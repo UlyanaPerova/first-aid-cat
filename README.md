@@ -198,6 +198,7 @@ As an example, this is what I keep in my own `custom/` folder:
   - memory and graphics card go through OpenRGB;
   - the wireless Lian Li fans are driven by the open-source [uni-wireless-sync](https://github.com/phstudy/uni-wireless-sync), and the "on" button sends back the exact preset the vendor app had saved, byte for byte;
   - the screen on the Thermalright liquid cooler shows the vendor logo forever unless something keeps sending it frames, so it is kept dark by the open-source [trcc-linux](https://github.com/Lexonight1/thermalright-trcc-linux).
+- **Colour.** The same row sets one colour on memory and fans: a few ready ones, or any colour from a window with a hue ring, drawn in the style of the old Windows colour dialog.
 - **It repairs itself.** The switch remembers what was asked. At login everything is brought back to that state, and every five minutes a small timer compares the hardware with it and fixes what drifted. The app only shows a yellow row when that repair has failed three times in an hour.
 - **Cooler screen.** A list in the row: switch the screen off, show system readings, or pick your own picture, GIF or video in a file chooser.
 - **Fan speed.** A row with the current speed and a list: quiet, medium, maximum.

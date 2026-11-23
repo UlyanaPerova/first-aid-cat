@@ -1087,3 +1087,9 @@ en: 7 h 56 min
 # ui.rs:MenuAct::Lang
 ru: Язык задан переменной APTECHKA_LANG — выбор в меню не действует, пока она установлена.
 en: The language is fixed by the APTECHKA_LANG variable, so the menu choice has no effect while it is set.
+
+ru: Цвет
+en: Colour
+
+ru: ОК
+en: OK

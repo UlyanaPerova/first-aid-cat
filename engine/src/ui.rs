@@ -165,6 +165,12 @@ pub enum Hit {
     BalloonMore,
     /// пункт этого списка: перейти к проблеме (номер в `St::problems`)
     Problem(u8),
+    /// окно выбора цвета: кольцо, квадрат, готовый цвет, кнопки
+    PickRing,
+    PickSquare,
+    PickPreset(u8),
+    PickOk,
+    PickCancel,
     Fix(u16),
     /// пункт списка действий строки: (строка, номер действия в её `fixes`)
     FixItem(u16, u8),
@@ -515,6 +521,74 @@ struct Dialog {
     cmd: Option<String>,
 }
 
+/// Окно выбора цвета (кольцо оттенков, внутри — квадрат насыщенности и яркости, справа — образец и готовые цвета).
+/// Открывается действием, у которого аргумент — «color?»; по «ОК» действие запускается с аргументом «rrggbb».
+struct Picker {
+    /// оттенок 0..360, насыщенность и яркость 0..1
+    hue: f32,
+    sat: f32,
+    val: f32,
+    /// действие, которое получит цвет: (код, подпись)
+    fix: (String, String),
+    /// что тянут мышью: 1 — кольцо, 2 — квадрат
+    drag: u8,
+}
+
+/// Готовые цвета в окне выбора (как «основные цвета» в старом окне Windows).
+const PICK_PRESETS: [u32; 12] =
+    [0xFFFFFF, 0xC2C2C2, 0xA8E0FF, 0x4FC3F7, 0x7E57C2, 0xFF70B0, 0xFF5252, 0xFF9800, 0xFFEB3B, 0x66BB6A, 0x26A69A, 0xFFE0B2];
+
+/// Где что в окне выбора цвета (в пикселях окна).
+#[derive(Clone, Copy)]
+struct PickGeo {
+    win: Rect,
+    /// центр кольца, внешний и внутренний радиусы
+    cx: i32,
+    cy: i32,
+    r_out: i32,
+    r_in: i32,
+    square: Rect,
+    sample: Rect,
+    presets: [Rect; 12],
+    ok: Rect,
+    cancel: Rect,
+}
+
+/// HSV (оттенок 0..360, насыщенность и яркость 0..1) → 0xRRGGBB.
+fn hsv_rgb(h: f32, s: f32, v: f32) -> u32 {
+    let h = h.rem_euclid(360.0) / 60.0;
+    let c = v * s;
+    let x = c * (1.0 - (h % 2.0 - 1.0).abs());
+    let (r, g, b) = match h as u32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    let f = |t: f32| ((t + m).clamp(0.0, 1.0) * 255.0).round() as u32;
+    (f(r) << 16) | (f(g) << 8) | f(b)
+}
+
+/// 0xRRGGBB → HSV (оттенок 0..360).
+fn rgb_hsv(rgb: u32) -> (f32, f32, f32) {
+    let (r, g, b) = (((rgb >> 16) & 255) as f32 / 255.0, ((rgb >> 8) & 255) as f32 / 255.0, (rgb & 255) as f32 / 255.0);
+    let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
+    let d = mx - mn;
+    let h = if d == 0.0 {
+        0.0
+    } else if mx == r {
+        60.0 * ((g - b) / d).rem_euclid(6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    (h, if mx == 0.0 { 0.0 } else { d / mx }, mx)
+}
+
 #[derive(Clone, Copy)]
 struct SpeedLive {
     phase: SpeedPhase,
@@ -556,6 +630,7 @@ struct St {
     fix_anchor: Rect,
     popup: Popup,
     dialog: Option<Dialog>,
+    picker: Option<Picker>,
     scroll: [i32; 3], // таблица, журнал, справка
     spravka: Option<SpravkaState>,
     tip: Option<Tip>,
@@ -630,6 +705,32 @@ impl St {
         let mut seen = std::collections::HashSet::new();
         v.retain(|p| seen.insert(p.0.clone()));
         v
+    }
+
+    /// Раскладка окна выбора цвета.
+    fn pick_geo(&self) -> PickGeo {
+        let k = self.k;
+        let right = self.geo().right;
+        let (w, h) = (372 * k, 318 * k);
+        let x = (right.x + (right.w - w) / 2).clamp(4 * k, (self.w - w - 4 * k).max(4 * k));
+        let y = (right.y + 110 * k).min(self.h - h - 10 * k).max(4 * k);
+        let win = Rect::new(x, y, w, h);
+        let (r_out, r_in) = (104 * k, 80 * k);
+        let (cx, cy) = (x + 18 * k + r_out, y + 40 * k + r_out);
+        // квадрат вписан в отверстие кольца с небольшим зазором
+        let side = ((r_in - 6 * k) as f32 * std::f32::consts::SQRT_2) as i32;
+        let square = Rect::new(cx - side / 2, cy - side / 2, side, side);
+        let col = x + 18 * k + 2 * r_out + 18 * k;
+        let sample = Rect::new(col, y + 40 * k, w - (col - x) - 18 * k, 46 * k);
+        let cell = 26 * k;
+        let mut presets = [Rect::default(); 12];
+        for (i, p) in presets.iter_mut().enumerate() {
+            *p = Rect::new(col + (i as i32 % 4) * (cell + 4 * k), sample.bottom() + 34 * k + (i as i32 / 4) * (cell + 4 * k), cell, cell);
+        }
+        let by = win.bottom() - 14 * k - 28 * k;
+        let cancel = Rect::new(win.right() - 14 * k - 100 * k, by, 100 * k, 28 * k);
+        let ok = Rect::new(cancel.x - 10 * k - 100 * k, by, 100 * k, 28 * k);
+        PickGeo { win, cx, cy, r_out, r_in, square, sample, presets, ok, cancel }
     }
 
     fn problem_titles(&self) -> Vec<String> {
@@ -889,6 +990,7 @@ impl Ui {
             pressed: None,
             pressed_problem: None,
             fix_anchor: Rect::default(),
+            picker: None,
             popup: Popup::None,
             dialog: None,
             scroll: [0; 3],
@@ -1341,6 +1443,10 @@ impl Ui {
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
         self.ensure_hits();
+        if let Some(part) = self.st.picker.as_ref().map(|p| p.drag).filter(|d| *d != 0) {
+            self.pick_at(part, x, y);
+            return;
+        }
         if let Some((y0, th0)) = self.st.split_drag {
             let k = self.st.k;
             let th = (th0 + y - y0).max(110 * k);
@@ -1497,6 +1603,16 @@ impl Ui {
                 }
             }
         }
+        match h {
+            Some(Hit::PickRing) | Some(Hit::PickSquare) => {
+                let part = if h == Some(Hit::PickRing) { 1 } else { 2 };
+                if let Some(p) = self.st.picker.as_mut() {
+                    p.drag = part;
+                }
+                self.pick_at(part, x, y);
+            }
+            _ => {}
+        }
         self.st.pressed_problem = match h {
             Some(Hit::Problem(i)) => self.st.problems().into_iter().nth(i as usize).map(|p| p.0),
             _ => None,
@@ -1548,6 +1664,11 @@ impl Ui {
     pub fn mouse_up(&mut self, x: i32, y: i32) -> Vec<Cmd> {
         self.ensure_hits();
         self.st.drag = None;
+        if let Some(p) = self.st.picker.as_mut().filter(|p| p.drag != 0) {
+            p.drag = 0;
+            self.st.pressed = None;
+            return Vec::new();
+        }
         if self.st.split_drag.take().is_some() {
             // запоминаем, как в Python-версии (реальную высоту, с учётом ограничений)
             let th = self.st.geo().table.h / self.st.k;
@@ -1636,6 +1757,13 @@ impl Ui {
 
     /// Окно подтверждения: что произойдёт и та же починка командой для терминала.
     fn open_fix(&mut self, id: &str, label: &str, arg: Option<String>) -> Vec<Cmd> {
+        // действие просит цвет: сначала окно выбора, действие запустится по «ОК» с выбранным цветом
+        if arg.as_deref() == Some("color?") {
+            let (hue, sat, val) = rgb_hsv(crate::prefs::load().get("pick_color").and_then(|v| v.as_u64()).map_or(0xA8E0FF, |v| v as u32 & 0xFF_FFFF));
+            self.st.picker = Some(Picker { hue, sat, val, fix: (id.to_string(), label.to_string()), drag: 0 });
+            self.invalidate_all_dialog();
+            return Vec::new();
+        }
         let cmd = fixes::manual(id, arg.as_deref());
         let warn = fixes::confirm_text(id);
         if warn.is_none() && cmd.is_none() {
@@ -1651,6 +1779,22 @@ impl Ui {
         });
         self.invalidate_all_dialog();
         Vec::new()
+    }
+
+    /// Мышь в окне выбора цвета: `part` 1 — кольцо (оттенок по углу), 2 — квадрат (насыщенность по x, яркость по y).
+    fn pick_at(&mut self, part: u8, x: i32, y: i32) {
+        let g = self.st.pick_geo();
+        let Some(p) = self.st.picker.as_mut() else { return };
+        if part == 1 {
+            let (dx, dy) = ((x - g.cx) as f32, (y - g.cy) as f32);
+            if dx != 0.0 || dy != 0.0 {
+                p.hue = dy.atan2(dx).to_degrees().rem_euclid(360.0);
+            }
+        } else {
+            p.sat = ((x - g.square.x) as f32 / (g.square.w - 1).max(1) as f32).clamp(0.0, 1.0);
+            p.val = 1.0 - ((y - g.square.y) as f32 / (g.square.h - 1).max(1) as f32).clamp(0.0, 1.0);
+        }
+        self.invalidate(g.win);
     }
 
     fn invalidate_all_dialog(&mut self) {
@@ -1793,6 +1937,26 @@ impl Ui {
                 self.close_popup();
                 if let Some(a) = act {
                     cmds.extend(self.menu_act(a));
+                }
+            }
+            Hit::PickRing | Hit::PickSquare => {}
+            Hit::PickPreset(i) => {
+                if let (Some(p), Some(c)) = (self.st.picker.as_mut(), PICK_PRESETS.get(i as usize)) {
+                    (p.hue, p.sat, p.val) = rgb_hsv(*c);
+                    let r = self.st.pick_geo().win;
+                    self.invalidate(r);
+                }
+            }
+            Hit::PickCancel => {
+                self.st.picker = None;
+                self.invalidate_all();
+            }
+            Hit::PickOk => {
+                if let Some(p) = self.st.picker.take() {
+                    let rgb = hsv_rgb(p.hue, p.sat, p.val);
+                    crate::prefs::update(|v| v["pick_color"] = serde_json::json!(rgb));
+                    self.invalidate_all();
+                    cmds.push(Cmd::RunFix { id: p.fix.0, label: p.fix.1, arg: Some(format!("{rgb:06x}")) });
                 }
             }
             Hit::DlgYes => {
@@ -1986,7 +2150,10 @@ impl Ui {
     }
 
     pub fn key_escape(&mut self) {
-        if self.st.dialog.is_some() {
+        if self.st.picker.is_some() {
+            self.st.picker = None;
+            self.invalidate_all();
+        } else if self.st.dialog.is_some() {
             self.st.dialog = None;
             self.invalidate_all_dialog();
         } else if self.st.spravka.is_some() {
@@ -1997,6 +2164,9 @@ impl Ui {
     }
 
     pub fn key_enter(&mut self) -> Vec<Cmd> {
+        if self.st.picker.is_some() {
+            return self.activate(Hit::PickOk);
+        }
         if self.st.dialog.is_some() {
             return self.activate(Hit::DlgYes);
         }
@@ -2252,6 +2422,8 @@ impl Ui {
                 (A11yRole::Row, t)
             }
             Hit::Art => (A11yRole::Button, "Кот-доктор (погладить)".into()),
+            Hit::PickOk => (A11yRole::Button, "ОК".into()),
+            Hit::PickCancel => (A11yRole::Button, "Отмена".into()),
             Hit::DlgYes => (A11yRole::Button, self.st.dialog.as_ref()?.yes_label.clone().unwrap_or_else(|| "Да".into())),
             Hit::DlgNo => (A11yRole::Button, self.st.dialog.as_ref()?.no_label.clone()),
             Hit::DlgCopy => (A11yRole::Button, "Скопировать команду".into()),
@@ -3337,10 +3509,10 @@ impl P<'_, '_> {
     // ── всплывающее поверх всего ──
     fn overlay(&mut self) {
         let is_open = self.s.popup != Popup::None;
-        if is_open || self.s.dialog.is_some() || self.s.spravka.is_some() {
+        if is_open || self.s.dialog.is_some() || self.s.spravka.is_some() || self.s.picker.is_some() {
             // подложка: клик мимо закрывает меню, а при окне вопроса блокирует всё остальное
             let whole = Rect::new(0, 0, self.s.w, self.s.h);
-            if self.s.dialog.is_some() || self.s.spravka.is_some() {
+            if self.s.dialog.is_some() || self.s.spravka.is_some() || self.s.picker.is_some() {
                 self.hit(whole, Hit::Block);
             } else {
                 self.hit(whole, Hit::Dismiss);
@@ -3358,7 +3530,69 @@ impl P<'_, '_> {
         self.popup();
         self.spravka();
         self.dialog();
+        self.picker();
         self.tooltip();
+    }
+
+    /// Окно выбора цвета.
+    fn picker(&mut self) {
+        let Some((hue, sat, val)) = self.s.picker.as_ref().map(|p| (p.hue, p.sat, p.val)) else { return };
+        let k = self.s.k;
+        let g = self.s.pick_geo();
+        let r = g.win;
+        // области нажатий (нужны и при пустом холсте): кольцо целиком, поверх него квадрат
+        self.hit(Rect::new(g.cx - g.r_out, g.cy - g.r_out, 2 * g.r_out, 2 * g.r_out), Hit::PickRing);
+        self.hit(g.square, Hit::PickSquare);
+        for (i, p) in g.presets.iter().enumerate() {
+            self.hit(*p, Hit::PickPreset(i as u8));
+        }
+        if !self.painting(r) && self.hits.is_none() {
+            return;
+        }
+        self.c.fill(Rect::new(r.x + 3 * k, r.y + 3 * k, r.w, r.h), 0x707070);
+        self.c.raised(r, FACE);
+        let tb = Rect::new(r.x + 3 * k, r.y + 3 * k, r.w - 6 * k, 22 * k);
+        self.c.gradient_h(tb, &[(0.0, 0x0A246A), (1.0, 0xA6CAF0)]);
+        self.text_l(tb, 6 * k, "Цвет", WHITE, self.fs(13), true);
+        // кольцо оттенков
+        let (ro2, ri2) = ((g.r_out * g.r_out) as f32, (g.r_in * g.r_in) as f32);
+        for y in -g.r_out..=g.r_out {
+            for x in -g.r_out..=g.r_out {
+                let d2 = (x * x + y * y) as f32;
+                if d2 <= ro2 && d2 >= ri2 {
+                    self.c.put(g.cx + x, g.cy + y, hsv_rgb((y as f32).atan2(x as f32).to_degrees(), 1.0, 1.0));
+                }
+            }
+        }
+        // квадрат: вправо — насыщеннее, вверх — ярче
+        let q = g.square;
+        self.c.sunken(q.inset(-2 * k), WHITE);
+        for y in 0..q.h {
+            let v = 1.0 - y as f32 / (q.h - 1).max(1) as f32;
+            for x in 0..q.w {
+                self.c.put(q.x + x, q.y + y, hsv_rgb(hue, x as f32 / (q.w - 1).max(1) as f32, v));
+            }
+        }
+        // метки: на кольце — выбранный оттенок, в квадрате — выбранная точка
+        let rm = (g.r_out + g.r_in) as f32 / 2.0;
+        let (mx, my) = (g.cx + (rm * hue.to_radians().cos()) as i32, g.cy + (rm * hue.to_radians().sin()) as i32);
+        let (sx, sy) = (q.x + (sat * (q.w - 1) as f32) as i32, q.y + ((1.0 - val) * (q.h - 1) as f32) as i32);
+        for (px, py) in [(mx, my), (sx, sy)] {
+            let m = Rect::new(px - 5 * k, py - 5 * k, 10 * k, 10 * k);
+            self.c.bevel(m, BLACK, BLACK);
+            self.c.bevel(m.inset(k), WHITE, WHITE);
+        }
+        // образец и его код
+        let rgb = hsv_rgb(hue, sat, val);
+        self.c.sunken(g.sample, rgb);
+        let code = format!("#{rgb:06X}");
+        let base = self.g.fonts.center_base(g.sample.bottom() + 6 * k, 18 * k, self.fs(13));
+        self.text(g.sample.x, base, &code, BLACK, self.fs(13), false);
+        for (i, p) in g.presets.iter().enumerate() {
+            self.c.sunken(*p, PICK_PRESETS[i]);
+        }
+        self.button(g.ok, "ОК", Hit::PickOk, true, true);
+        self.button(g.cancel, "Отмена", Hit::PickCancel, true, false);
     }
 
     /// Окно «Справка от Мяудоктора»: лист бумаги с прокруткой, «Сохранить как картинку…», «Закрыть».
@@ -3428,6 +3662,9 @@ impl P<'_, '_> {
         let mut r = self.popup_rect();
         if self.s.dialog.is_some() {
             r = r.union(self.dialog_rect());
+        }
+        if self.s.picker.is_some() {
+            r = r.union(self.s.pick_geo().win.inset(-4 * self.s.k));
         }
         if self.s.spravka.is_some() {
             r = r.union(self.s.sp_geo().win.inset(-4 * self.s.k));
@@ -3959,6 +4196,64 @@ mod tests {
         u.set_checks(vec![chk("net", "B", "bad", "", &[("b", "B", None)])], false);
         let c = u.mouse_up(x, y);
         assert!(!c.iter().any(|c| matches!(c, Cmd::RunFix { id, .. } if id == "b")));
+    }
+
+    #[test]
+    fn hsv_round_trip_and_known_colours() {
+        assert_eq!((hsv_rgb(0.0, 1.0, 1.0), hsv_rgb(120.0, 1.0, 1.0), hsv_rgb(240.0, 1.0, 1.0)), (0xFF0000, 0x00FF00, 0x0000FF));
+        assert_eq!((hsv_rgb(77.0, 0.0, 1.0), hsv_rgb(77.0, 1.0, 0.0), hsv_rgb(360.0, 1.0, 1.0)), (0xFFFFFF, 0x000000, 0xFF0000));
+        for c in PICK_PRESETS.into_iter().chain([0x123456, 0x000000, 0x010203, 0xFEFDFC]) {
+            let (h, s, v) = rgb_hsv(c);
+            let back = hsv_rgb(h, s, v);
+            // округление — не больше единицы на канал
+            for sh in [16, 8, 0] {
+                assert!((((c >> sh) & 255) as i32 - ((back >> sh) & 255) as i32).abs() <= 1, "{c:06x} -> {back:06x}");
+            }
+        }
+    }
+
+    /// Действие с аргументом «color?» открывает окно выбора цвета; готовый цвет и «ОК» запускают действие с «rrggbb»,
+    /// «Отмена» и Esc ничего не запускают; кольцо и квадрат меняют оттенок, насыщенность и яркость.
+    #[test]
+    fn colour_picker_runs_the_fix_with_the_chosen_colour() {
+        crate::regress_common::with_fake_home("ui_pick", |_| {
+            let mut u = Ui::new(1, 900, 700);
+            assert!(u.open_fix("my_x", "Цвет", Some("color?".into())).is_empty());
+            assert!(u.st.picker.is_some());
+            u.hits_ok = false;
+            u.ensure_hits();
+            // готовый цвет № 5 — розовый
+            let r = u.hit_rect(Hit::PickPreset(5));
+            assert!(!r.is_empty());
+            u.mouse_down(r.x + 3, r.y + 3);
+            u.mouse_up(r.x + 3, r.y + 3);
+            let g = u.st.pick_geo();
+            // кольцо: точка справа от центра — оттенок 0 (красный); квадрат: правый верхний угол — чистый яркий цвет
+            let ring_x = g.cx + (g.r_out + g.r_in) / 2;
+            u.mouse_down(ring_x, g.cy);
+            u.mouse_move(ring_x, g.cy + 1);
+            u.mouse_up(ring_x, g.cy + 1);
+            u.mouse_down(g.square.right() - 1, g.square.y);
+            u.mouse_up(g.square.right() - 1, g.square.y);
+            let p = u.st.picker.as_ref().unwrap();
+            assert!(p.hue < 3.0 && p.sat > 0.98 && p.val > 0.98 && p.drag == 0, "{} {} {}", p.hue, p.sat, p.val);
+            u.hits_ok = false;
+            u.ensure_hits();
+            let ok = u.hit_rect(Hit::PickOk);
+            u.mouse_down(ok.x + 5, ok.y + 5);
+            let cmds = u.mouse_up(ok.x + 5, ok.y + 5);
+            assert!(u.st.picker.is_none());
+            let arg = cmds
+                .iter()
+                .find_map(|c| if let Cmd::RunFix { id, arg, .. } = c { (id == "my_x").then(|| arg.clone()) } else { None })
+                .flatten()
+                .unwrap();
+            assert!(arg.len() == 6 && arg.starts_with("ff0") && arg.chars().all(|c| c.is_ascii_hexdigit()), "{arg}");
+            // отмена ничего не запускает
+            u.open_fix("my_x", "Цвет", Some("color?".into()));
+            u.key_escape();
+            assert!(u.st.picker.is_none());
+        });
     }
 
     /// Строка с несколькими действиями: кнопка-заголовок открывает список, обновление проверок его не закрывает,

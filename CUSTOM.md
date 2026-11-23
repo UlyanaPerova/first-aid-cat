@@ -115,6 +115,16 @@ To offer several actions in one row, put a header first: `fx("menu", "Speed", No
 
 Every argument you pass this way must be accepted by your `valid()`.
 
+### Asking for a colour
+
+Give a fix the argument `color?` and the app opens a colour window first: a hue ring, a square for shade inside it, a sample and a row of ready colours. When the person presses OK, your fix runs with the chosen colour as its argument, six hex digits such as `a8e0ff`:
+
+```rust
+fx("my_lights_color", "Choose a colour…", Some("color?"))
+```
+
+Your `valid()` must accept both `color?` and six hex digits.
+
 ## 6. Let an AI agent write it for you
 
 If you use Claude Code, Codex or another coding agent, open it in the repository folder and give it a request like this one, with your problem in the middle:
