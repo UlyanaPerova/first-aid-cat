@@ -115,6 +115,10 @@ To offer several actions in one row, put a header first: `fx("menu", "Speed", No
 
 Every argument you pass this way must be accepted by your `valid()`.
 
+### A second list: "More"
+
+When a row has too many actions for one list, put a fix with the id `more` among them: `fx("more", "More servers", None)`. Everything after it moves into a second list that opens from the "More ▸" item, laid out in as many columns as the window needs. Up to 200 actions fit there.
+
 ### Asking for a colour
 
 Give a fix the argument `color?` and the app opens a colour window first: a hue ring, a square for shade inside it, a sample and a row of ready colours. When the person presses OK, your fix runs with the chosen colour as its argument, six hex digits such as `a8e0ff`:

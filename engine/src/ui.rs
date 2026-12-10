@@ -235,6 +235,8 @@ enum Popup {
     Problems,
     /// выбор действия у строки с несколькими действиями (первое — заголовок «menu»): номер строки
     RowFixes(u16),
+    /// второй список той же строки: всё, что идёт после действия «more» («Ещё ▸»), в несколько колонок
+    RowMore(u16),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1177,15 +1179,17 @@ impl Ui {
         // список действий строки открыт по её номеру: после перестройки найдём ту же строку по названию
         // (проверки обновляются каждые несколько секунд — закрывать список на каждое обновление нельзя)
         let menu_title = match self.st.popup {
-            Popup::RowFixes(i) => self.st.rows.get(i as usize).map(|r| r.title.clone()),
+            Popup::RowFixes(i) | Popup::RowMore(i) => self.st.rows.get(i as usize).map(|r| r.title.clone()),
             _ => None,
         };
+        let more = matches!(self.st.popup, Popup::RowMore(_));
         self.rebuild_rows_inner();
-        if let Popup::RowFixes(_) = self.st.popup {
+        if matches!(self.st.popup, Popup::RowFixes(_) | Popup::RowMore(_)) {
             let again = menu_title.and_then(|t| self.st.rows.iter().position(|r| r.title == t && r.fixes.first().is_some_and(|f| f.id == "menu")));
             match again {
-                Some(i) => self.st.popup = Popup::RowFixes(i as u16),
-                None => self.close_popup(),
+                Some(i) if more && self.st.rows[i].fixes.iter().any(|f| f.id == "more") => self.st.popup = Popup::RowMore(i as u16),
+                Some(i) if !more => self.st.popup = Popup::RowFixes(i as u16),
+                _ => self.close_popup(),
             }
         }
     }
@@ -1595,7 +1599,7 @@ impl Ui {
                     | Some(Hit::BalloonMore)
                     // список действий строки: его пункты и сама кнопка строки
                     | Some(Hit::FixItem(..))
-            ) || matches!((h, self.st.popup), (Some(Hit::Fix(a)), Popup::RowFixes(b)) if a == b);
+            ) || matches!((h, self.st.popup), (Some(Hit::Fix(a)), Popup::RowFixes(b) | Popup::RowMore(b)) if a == b);
             if !inside {
                 self.close_popup();
                 if h != Some(Hit::Art) {
@@ -1866,6 +1870,11 @@ impl Ui {
             }
             Hit::FixItem(i, j) => {
                 let f = self.st.rows.get(i as usize).and_then(|r| r.fixes.get(j as usize).cloned());
+                // «Ещё ▸» — не действие, а второй список той же строки
+                if f.as_ref().is_some_and(|f| f.id == "more") {
+                    self.toggle_popup(Popup::RowMore(i));
+                    return cmds;
+                }
                 self.close_popup();
                 if let Some(f) = f {
                     cmds.extend(self.open_fix(&f.id, &f.label, f.arg.clone()));
@@ -3675,6 +3684,36 @@ impl P<'_, '_> {
         r
     }
 
+    /// Подписи первого списка строки: действия после заголовка «menu» до «more» включительно («Ещё ▸»).
+    fn first_items(&self, row: u16) -> Vec<String> {
+        let Some(r) = self.s.rows.get(row as usize) else { return Vec::new() };
+        let end = r.fixes.iter().position(|f| f.id == "more").map_or(r.fixes.len(), |m| m + 1);
+        r.fixes[1.min(end)..end].iter().map(|f| if f.id == "more" { format!("{} ▸", crate::i18n::tr(&f.label)) } else { f.label.clone() }).collect()
+    }
+
+    /// Второй список строки: номер первого действия после «more» и подписи всех таких действий (не больше 200).
+    fn more_items(&self, row: u16) -> (usize, Vec<String>) {
+        let Some(r) = self.s.rows.get(row as usize) else { return (0, Vec::new()) };
+        let Some(m) = r.fixes.iter().position(|f| f.id == "more") else { return (0, Vec::new()) };
+        (m + 1, r.fixes[m + 1..].iter().take(200).map(|f| f.label.clone()).collect())
+    }
+
+    /// Сетка второго списка: строк в колонке, число колонок, ширина колонки.
+    fn more_grid(&mut self, labels: &[String]) -> (i32, i32, i32) {
+        let k = self.s.k;
+        let px = self.fs(14);
+        let per = ((self.s.h - 20 * k) / (24 * k)).max(4);
+        let n = labels.len().max(1) as i32;
+        let cols = (n + per - 1) / per;
+        let per = (n + cols - 1) / cols; // ровные колонки
+        let mut cw = 0;
+        for l in labels {
+            cw = cw.max(self.width(l, px, false));
+        }
+        let cw = (cw + 22 * k).min(((self.s.w - 14 * k) / cols).max(60 * k));
+        (per, cols, cw)
+    }
+
     fn popup_rect(&mut self) -> Rect {
         let k = self.s.k;
         let px = self.fs(14);
@@ -3707,10 +3746,20 @@ impl P<'_, '_> {
                 let x = (sr.right() - w).max(4 * k);
                 Rect::new(x, sr.bottom() + 2 * k, w, n * 40 * k + 8 * k)
             }
+            Popup::RowMore(i) => {
+                // все действия после «more», в столько колонок, чтобы влезть в окно по высоте
+                let (_, labels) = self.more_items(i);
+                let (per, cols, cw) = self.more_grid(&labels);
+                let b = self.s.fix_anchor;
+                let w = (cols * cw + 6 * k).min(self.s.w - 8 * k);
+                let h = per * 24 * k + 6 * k;
+                let x = (b.right() - w).clamp(4 * k, (self.s.w - w - 4 * k).max(4 * k));
+                let y = (b.y - h / 2).clamp(4 * k, (self.s.h - h - 4 * k).max(4 * k));
+                Rect::new(x, y, w, h)
+            }
             Popup::RowFixes(i) => {
                 // под кнопкой строки, правым краем к ней; не помещается вниз — над кнопкой
-                let labels: Vec<String> =
-                    self.s.rows.get(i as usize).map(|r| r.fixes.iter().skip(1).map(|f| f.label.clone()).collect()).unwrap_or_default();
+                let labels: Vec<String> = self.first_items(i);
                 let mut w = 0;
                 for l in &labels {
                     w = w.max(self.width(l, px, false));
@@ -3801,9 +3850,24 @@ impl P<'_, '_> {
                 }
             }
             Popup::Sessions => self.sessions_list(r),
+            Popup::RowMore(row) => {
+                let (first, labels) = self.more_items(row);
+                let (per, _, cw) = self.more_grid(&labels);
+                for (i, label) in labels.iter().enumerate() {
+                    let (col, line) = (i as i32 / per, i as i32 % per);
+                    let ir = Rect::new(r.x + 3 * k + col * cw, r.y + 3 * k + line * 24 * k, cw, 24 * k);
+                    let h = Hit::FixItem(row, (first + i).min(255) as u8);
+                    self.hit(ir, h);
+                    let hov = self.hover(h);
+                    if hov {
+                        self.c.fill(ir, SELECT);
+                    }
+                    let label = self.g.fonts.fit(label, cw - 14 * k, px, false);
+                    self.text_l(ir, 8 * k, &label, if hov { WHITE } else { BLACK }, px, false);
+                }
+            }
             Popup::RowFixes(row) => {
-                let labels: Vec<String> =
-                    self.s.rows.get(row as usize).map(|r| r.fixes.iter().skip(1).map(|f| f.label.clone()).collect()).unwrap_or_default();
+                let labels: Vec<String> = self.first_items(row);
                 for (i, label) in labels.iter().enumerate() {
                     let ir = Rect::new(r.x + 3 * k, r.y + 3 * k + i as i32 * 24 * k, r.w - 6 * k, 24 * k);
                     let h = Hit::FixItem(row, i as u8 + 1);
@@ -4196,6 +4260,62 @@ mod tests {
         u.set_checks(vec![chk("net", "B", "bad", "", &[("b", "B", None)])], false);
         let c = u.mouse_up(x, y);
         assert!(!c.iter().any(|c| matches!(c, Cmd::RunFix { id, .. } if id == "b")));
+    }
+
+    /// «Ещё ▸»: действия после «more» открываются вторым списком в несколько колонок; выбор в нём запускает
+    /// именно то действие; обновление проверок второй список не закрывает.
+    #[test]
+    fn more_item_opens_a_second_list_with_all_the_rest() {
+        let mut fixes: Vec<(String, String, Option<String>)> =
+            vec![("menu".into(), "VPN".into(), None), ("heal".into(), "Починить".into(), None), ("more".into(), "Ещё".into(), None)];
+        fixes.extend((0..70).map(|i| ("pin".to_string(), format!("Сервер {i:02}"), Some(format!("id{i:02}")))));
+        let rows = || {
+            let f: Vec<(&str, &str, Option<&str>)> = fixes.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_deref())).collect();
+            vec![chk("net", "VPN", "info", "", &f)]
+        };
+        let mut u = Ui::new(1, 1300, 800);
+        u.set_checks(rows(), false);
+        u.ensure_hits();
+        let r = u.hit_rect(Hit::Fix(0));
+        u.mouse_down(r.x + 5, r.y + 5);
+        u.mouse_up(r.x + 5, r.y + 5);
+        assert_eq!(u.st.popup, Popup::RowFixes(0));
+        u.hits_ok = false;
+        u.ensure_hits();
+        // в первом списке — «Починить» и «Ещё», серверов нет
+        let first: Vec<Hit> = u.hits.iter().map(|(_, h)| *h).filter(|h| matches!(h, Hit::FixItem(..))).collect();
+        assert_eq!(first, [Hit::FixItem(0, 1), Hit::FixItem(0, 2)]);
+        let m = u.hit_rect(Hit::FixItem(0, 2));
+        u.mouse_down(m.x + 5, m.y + 5);
+        assert!(u.mouse_up(m.x + 5, m.y + 5).is_empty());
+        assert_eq!(u.st.popup, Popup::RowMore(0));
+        u.set_checks(rows(), false);
+        assert_eq!(u.st.popup, Popup::RowMore(0));
+        u.hits_ok = false;
+        u.ensure_hits();
+        let all: Vec<Hit> = u.hits.iter().map(|(_, h)| *h).filter(|h| matches!(h, Hit::FixItem(..))).collect();
+        assert_eq!(all.len(), 70);
+        // все пункты — в пределах окна
+        for h in &all {
+            let r = u.hit_rect(*h);
+            assert!(
+                r.x >= 0 && r.y >= 0 && r.right() <= u.st.w && r.bottom() <= u.st.h,
+                "{h:?} {} {} {} {} в окне {}×{}",
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                u.st.w,
+                u.st.h
+            );
+        }
+        // «Сервер 42» — действие № 3 + 42
+        let r = u.hit_rect(Hit::FixItem(0, 45));
+        u.mouse_down(r.x + 5, r.y + 5);
+        let cmds = u.mouse_up(r.x + 5, r.y + 5);
+        assert_eq!(u.st.popup, Popup::None);
+        let arg = cmds.iter().find_map(|c| if let Cmd::RunFix { arg, .. } = c { arg.clone() } else { None });
+        assert_eq!(arg.as_deref(), Some("id42"));
     }
 
     #[test]
