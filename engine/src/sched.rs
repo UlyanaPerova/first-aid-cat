@@ -588,6 +588,18 @@ fn read_results() -> Option<Vec<Check>> {
 
 /// Записать строки проверок в файл (общий формат для checks.json и speed.json).
 fn write_checks(path: &std::path::Path, all: &[Check]) {
+    // папка сеанса, файлы одноразовые: без принудительной записи на диск (fsync), атомарность — та же (tmp → rename)
+    let _ = crate::store::write_private_quick(path, checks_json(all).as_bytes());
+}
+
+/// Те же строки такими, какими их получит окно, когда проверяет не оно само, а другая копия программы (виджет,
+/// значок): через общий файл, где действия проходят отбор по списку известных. Снимки окна и тесты берут строки
+/// отсюда — иначе они показывают не то, что видит человек (так уже дважды терялись служебные метки списков).
+pub fn as_reader_sees(all: &[Check]) -> Vec<Check> {
+    checks_from_json(&checks_json(all)).map(|(_, c)| c).unwrap_or_default()
+}
+
+fn checks_json(all: &[Check]) -> String {
     let j = serde_json::json!({
         "time": crate::ui::now_secs(),
         "checks": all.iter().map(|c| serde_json::json!({
@@ -596,13 +608,16 @@ fn write_checks(path: &std::path::Path, all: &[Check]) {
             "fixes": c.fixes.iter().map(|f| serde_json::json!({"id": f.id, "label": f.label, "arg": f.arg})).collect::<Vec<_>>(),
         })).collect::<Vec<_>>(),
     });
-    // папка сеанса, файлы одноразовые: без принудительной записи на диск (fsync), атомарность — та же (tmp → rename)
-    let _ = crate::store::write_private_quick(path, j.to_string().as_bytes());
+    j.to_string()
 }
 
 /// Прочитать строки проверок: (когда записаны, строки).
 fn read_checks(path: &std::path::Path) -> Option<(i64, Vec<Check>)> {
-    let j: serde_json::Value = serde_json::from_str(&crate::store::read_capped(path, 8 << 20).ok()?).ok()?;
+    checks_from_json(&crate::store::read_capped(path, 8 << 20).ok()?)
+}
+
+fn checks_from_json(text: &str) -> Option<(i64, Vec<Check>)> {
+    let j: serde_json::Value = serde_json::from_str(text).ok()?;
     let s = |v: &serde_json::Value, k: &str| v[k].as_str().unwrap_or("").to_string();
     // key и unit в Check — &'static str: берём из каталога (по коду) и из списка групп
     const KEYS: [&str; 6] = ["net", "ai", "gpu", "dev", "theme", "sys"];
@@ -711,6 +726,12 @@ mod menu_roundtrip_tests {
         let (_, back) = read_checks(&p).unwrap();
         let ids: Vec<&str> = back[0].fixes.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["menu", "proxy_off"]);
+        // раскрывающийся пункт «more» и всё, что за ним, тоже доходят до окна — и в том же порядке
+        let mut long = vec![fx("menu", "VPN"), fx("proxy_off", "A"), fx("more", "Ещё")];
+        long.extend((0..120).map(|_| fx("dns_flush", "Сервер")));
+        let seen = as_reader_sees(&[Check::new("sys", "Строка", "info", "x").fixes(long)]);
+        let ids: Vec<&str> = seen[0].fixes.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!((ids.len(), ids[2], ids[3], ids[122]), (123, "more", "dns_flush", "dns_flush"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

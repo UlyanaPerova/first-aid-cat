@@ -115,9 +115,9 @@ To offer several actions in one row, put a header first: `fx("menu", "Speed", No
 
 Every argument you pass this way must be accepted by your `valid()`.
 
-### A second list: "More"
+### Lists that open to the side
 
-When a row has too many actions for one list, put a fix with the id `more` among them: `fx("more", "More servers", None)`. Everything after it moves into a second list that opens from the "More ▸" item, laid out in as many columns as the window needs. Up to 200 actions fit there.
+When a row has too many actions for one list, put a fix with the id `more` among them: `fx("more", "Blanc servers", None)`. It becomes an item with a small triangle, and everything after it, up to the next `more` or the end, opens as its own list beside the first one when the item is pressed. Use several `more` items to group a long list, for example by provider. The second list is laid out in as many columns as it needs to stay inside the window.
 
 ### Asking for a colour
 

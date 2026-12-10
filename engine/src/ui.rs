@@ -173,7 +173,7 @@ pub enum Hit {
     PickCancel,
     Fix(u16),
     /// пункт списка действий строки: (строка, номер действия в её `fixes`)
-    FixItem(u16, u8),
+    FixItem(u16, u16),
     /// «Игнорировать» / «Не игнорировать» у строки
     Ignore(u16),
     /// «Игнорировать всё» (все красные и жёлтые) / «Вернуть всё»
@@ -235,8 +235,9 @@ enum Popup {
     Problems,
     /// выбор действия у строки с несколькими действиями (первое — заголовок «menu»): номер строки
     RowFixes(u16),
-    /// второй список той же строки: всё, что идёт после действия «more» («Ещё ▸»), в несколько колонок
-    RowMore(u16),
+    /// первый список и рядом второй: действия после раскрывающегося пункта «more» (строка, номер этого пункта в
+    /// её действиях) до следующего «more»; второй список — в столько колонок, сколько нужно, чтобы влезть в окно
+    RowMore(u16, u16),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -709,6 +710,33 @@ impl St {
         v
     }
 
+    /// Первый список строки: (номер действия, подпись, раскрывающийся ли это пункт «more»). В него идут действия
+    /// после заголовка «menu» до первого «more» и сами пункты «more»; то, что стоит после каждого «more», — уже
+    /// его второй список.
+    fn first_list(&self, row: u16) -> Vec<(usize, String, bool)> {
+        let Some(r) = self.rows.get(row as usize) else { return Vec::new() };
+        let mut out = Vec::new();
+        let mut inside = false;
+        for (i, f) in r.fixes.iter().enumerate().skip(1) {
+            if f.id == "more" {
+                inside = true;
+                out.push((i, f.label.clone(), true));
+            } else if !inside {
+                out.push((i, f.label.clone(), false));
+            }
+        }
+        out
+    }
+
+    /// Второй список: действия после пункта «more» с номером `m` до следующего «more» (номер действия, подпись).
+    fn more_list(&self, row: u16, m: u16) -> Vec<(usize, String)> {
+        let Some(r) = self.rows.get(row as usize) else { return Vec::new() };
+        if r.fixes.get(m as usize).is_none_or(|f| f.id != "more") {
+            return Vec::new();
+        }
+        r.fixes.iter().enumerate().skip(m as usize + 1).take_while(|(_, f)| f.id != "more").map(|(i, f)| (i, f.label.clone())).collect()
+    }
+
     /// Раскладка окна выбора цвета.
     fn pick_geo(&self) -> PickGeo {
         let k = self.k;
@@ -1171,26 +1199,52 @@ impl Ui {
     }
 
     fn rebuild_rows(&mut self) {
+        // нажатие на пункт списка действий переживает обновление проверок (они приходят каждые несколько секунд,
+        // а во время круга — по нескольку раз в секунду): запоминаем сам пункт и после перестройки находим его заново
+        let pressed_item = match self.st.pressed {
+            Some(Hit::FixItem(i, j)) => self.st.rows.get(i as usize).and_then(|r| r.fixes.get(j as usize).map(|f| (r.title.clone(), f.clone()))),
+            _ => None,
+        };
         // строки перестраиваются (пришли новые проверки) — начатое нажатие на кнопку строки отменяется:
         // кнопка по номеру строки указала бы уже на другую починку
         if matches!(self.st.pressed, Some(Hit::Fix(_)) | Some(Hit::FixItem(..)) | Some(Hit::Ignore(_)) | Some(Hit::Row(_))) {
             self.st.pressed = None;
         }
-        // список действий строки открыт по её номеру: после перестройки найдём ту же строку по названию
-        // (проверки обновляются каждые несколько секунд — закрывать список на каждое обновление нельзя)
-        let menu_title = match self.st.popup {
-            Popup::RowFixes(i) | Popup::RowMore(i) => self.st.rows.get(i as usize).map(|r| r.title.clone()),
+        // список действий строки открыт по её номеру: после перестройки найдём ту же строку по названию, а открытый
+        // второй список — по подписи его пункта (закрывать списки на каждое обновление нельзя)
+        let open = match self.st.popup {
+            Popup::RowFixes(i) => self.st.rows.get(i as usize).map(|r| (r.title.clone(), None)),
+            Popup::RowMore(i, m) => self.st.rows.get(i as usize).map(|r| (r.title.clone(), r.fixes.get(m as usize).map(|f| f.label.clone()))),
             _ => None,
         };
-        let more = matches!(self.st.popup, Popup::RowMore(_));
+        let listed = matches!(self.st.popup, Popup::RowFixes(_) | Popup::RowMore(..));
+        let before = if listed { self.overlay_rect() } else { Rect::default() };
         self.rebuild_rows_inner();
-        if matches!(self.st.popup, Popup::RowFixes(_) | Popup::RowMore(_)) {
-            let again = menu_title.and_then(|t| self.st.rows.iter().position(|r| r.title == t && r.fixes.first().is_some_and(|f| f.id == "menu")));
-            match again {
-                Some(i) if more && self.st.rows[i].fixes.iter().any(|f| f.id == "more") => self.st.popup = Popup::RowMore(i as u16),
-                Some(i) if !more => self.st.popup = Popup::RowFixes(i as u16),
-                _ => self.close_popup(),
+        if listed {
+            let row =
+                open.as_ref().and_then(|(t, _)| self.st.rows.iter().position(|r| r.title == *t && r.fixes.first().is_some_and(|f| f.id == "menu")));
+            self.st.popup = match (row, open.and_then(|(_, label)| label)) {
+                (Some(i), Some(label)) => match self.st.rows[i].fixes.iter().position(|f| f.id == "more" && f.label == label) {
+                    Some(m) => Popup::RowMore(i as u16, m as u16),
+                    None => Popup::RowFixes(i as u16),
+                },
+                (Some(i), None) => Popup::RowFixes(i as u16),
+                (None, _) => Popup::None,
+            };
+            // состав списков мог смениться — перерисовать и прежнее место, и новое
+            let after = self.overlay_rect();
+            self.invalidate(before);
+            self.invalidate(after);
+            if self.st.popup == Popup::None {
+                self.invalidate_popup_anchors();
             }
+        }
+        if let Some((title, fix)) = pressed_item {
+            self.st.pressed = self.st.rows.iter().enumerate().find_map(|(i, r)| {
+                let j =
+                    (r.title == title).then(|| r.fixes.iter().position(|f| f.id == fix.id && f.arg == fix.arg && f.label == fix.label)).flatten()?;
+                Some(Hit::FixItem(i as u16, j as u16))
+            });
         }
     }
 
@@ -1565,6 +1619,10 @@ impl Ui {
             self.set_scroll(2, cur - (lines * 48.0 * k as f32) as i32);
             return;
         }
+        // пока открыт список, колесо не крутит таблицу под ним: строки уехали бы из-под своего списка
+        if self.st.popup != Popup::None {
+            return;
+        }
         let id = if g.table.contains(x, y) {
             0
         } else if self.st.log_vis && g.log.contains(x, y) {
@@ -1599,7 +1657,7 @@ impl Ui {
                     | Some(Hit::BalloonMore)
                     // список действий строки: его пункты и сама кнопка строки
                     | Some(Hit::FixItem(..))
-            ) || matches!((h, self.st.popup), (Some(Hit::Fix(a)), Popup::RowFixes(b) | Popup::RowMore(b)) if a == b);
+            ) || matches!((h, self.st.popup), (Some(Hit::Fix(a)), Popup::RowFixes(b) | Popup::RowMore(b, _)) if a == b);
             if !inside {
                 self.close_popup();
                 if h != Some(Hit::Art) {
@@ -1701,6 +1759,16 @@ impl Ui {
             }
         }
         self.activate(h)
+    }
+
+    /// Открыть именно этот список (или сменить один на другой), перерисовав и прежнее место, и новое.
+    fn set_popup(&mut self, p: Popup) {
+        let before = self.overlay_rect();
+        self.st.popup = p;
+        let after = self.overlay_rect();
+        self.invalidate(before);
+        self.invalidate(after);
+        self.invalidate_popup_anchors();
     }
 
     fn toggle_popup(&mut self, p: Popup) {
@@ -1870,9 +1938,10 @@ impl Ui {
             }
             Hit::FixItem(i, j) => {
                 let f = self.st.rows.get(i as usize).and_then(|r| r.fixes.get(j as usize).cloned());
-                // «Ещё ▸» — не действие, а второй список той же строки
+                // раскрывающийся пункт («… ▸») — не действие: рядом открывается его список; нажали ещё раз — закрывается
                 if f.as_ref().is_some_and(|f| f.id == "more") {
-                    self.toggle_popup(Popup::RowMore(i));
+                    let next = if self.st.popup == Popup::RowMore(i, j) { Popup::RowFixes(i) } else { Popup::RowMore(i, j) };
+                    self.set_popup(next);
                     return cmds;
                 }
                 self.close_popup();
@@ -1883,9 +1952,14 @@ impl Ui {
             Hit::Fix(i) => {
                 if let Some(f) = self.st.rows.get(i as usize).and_then(|r| r.fixes.first().cloned()) {
                     if f.id == "menu" {
-                        // кнопка-заголовок: под ней список остальных действий строки
-                        self.st.fix_anchor = self.hit_rect(Hit::Fix(i));
-                        self.toggle_popup(Popup::RowFixes(i));
+                        // кнопка-заголовок: под ней список остальных действий строки; списки этой строки уже
+                        // открыты — нажатие на кнопку закрывает их все
+                        if matches!(self.st.popup, Popup::RowFixes(b) | Popup::RowMore(b, _) if b == i) {
+                            self.close_popup();
+                        } else {
+                            self.st.fix_anchor = self.hit_rect(Hit::Fix(i));
+                            self.set_popup(Popup::RowFixes(i));
+                        }
                     } else if f.id == "unit_toggle" {
                         // «Показатели»: включить/выключить без подтверждения, включённый — сразу проверить
                         if let Some(u) = f.arg.as_deref().and_then(catalog::find) {
@@ -2594,6 +2668,46 @@ impl Ui {
                 self.st.hover = Some(h);
                 if let Some(t) = self.tip_text(h) {
                     self.show_tip(t);
+                }
+            }
+        } else if let Some(t) = what.strip_prefix("menu:") {
+            // menu:<часть названия строки> — нажать кнопку этой строки настоящим нажатием мыши (у строки со списком
+            // действий откроется список)
+            if let Some(i) = self.st.rows.iter().position(|r| r.title.contains(t)) {
+                // строка может быть ниже видимой части таблицы — подкрутить её в поле зрения, как это сделал бы человек
+                if self.hit_rect(Hit::Fix(i as u16)).is_empty() {
+                    let rh = 26 * self.st.k;
+                    self.set_scroll(0, (i as i32 - 3).max(0) * rh);
+                    self.hits_ok = false;
+                    self.ensure_hits();
+                }
+                let r = self.hit_rect(Hit::Fix(i as u16));
+                if !r.is_empty() {
+                    let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+                    self.mouse_move(x, y);
+                    cmds.extend(self.mouse_down(x, y));
+                    cmds.extend(self.mouse_up(x, y));
+                }
+            }
+        } else if let Some(t) = what.strip_prefix("item:") {
+            // item:<часть подписи> — нажать мышью пункт открытого списка действий строки; мышь остаётся на пункте
+            let row = match self.st.popup {
+                Popup::RowFixes(i) | Popup::RowMore(i, _) => Some(i),
+                _ => None,
+            };
+            let item = row.and_then(|i| {
+                self.st.rows.get(i as usize)?.fixes.iter().position(|f| f.id != "menu" && f.label.contains(t)).map(|j| Hit::FixItem(i, j as u16))
+            });
+            if let Some(h) = item {
+                self.hits_ok = false;
+                self.ensure_hits();
+                let r = self.hit_rect(h);
+                if !r.is_empty() {
+                    let (x, y) = (r.x + r.w / 2, r.y + r.h / 2);
+                    self.mouse_move(x, y);
+                    cmds.extend(self.mouse_down(x, y));
+                    cmds.extend(self.mouse_up(x, y));
+                    self.mouse_move(x, y);
                 }
             }
         } else if let Some(id) = what.strip_prefix("runfix:") {
@@ -3684,34 +3798,109 @@ impl P<'_, '_> {
         r
     }
 
-    /// Подписи первого списка строки: действия после заголовка «menu» до «more» включительно («Ещё ▸»).
-    fn first_items(&self, row: u16) -> Vec<String> {
-        let Some(r) = self.s.rows.get(row as usize) else { return Vec::new() };
-        let end = r.fixes.iter().position(|f| f.id == "more").map_or(r.fixes.len(), |m| m + 1);
-        r.fixes[1.min(end)..end].iter().map(|f| if f.id == "more" { format!("{} ▸", crate::i18n::tr(&f.label)) } else { f.label.clone() }).collect()
+    /// Сетка списка из `n` пунктов: (строк в колонке, колонок, ширина колонки). Колонок столько, чтобы список влез
+    /// в окно по высоте; если при этом он не влезает в отведённую ширину `avail`, колонки сужаются (подписи тогда
+    /// обрезаются многоточием) — список никогда не уходит за край окна.
+    fn list_grid(&self, n: usize, natural: i32, avail: i32) -> (i32, i32, i32) {
+        let k = self.s.k;
+        let fit = ((self.s.h - 14 * k) / (24 * k)).max(3);
+        let n = n.max(1) as i32;
+        let cols = (n + fit - 1) / fit;
+        let per = (n + cols - 1) / cols; // ровные колонки
+        (per, cols, natural.min(((avail - 6 * k) / cols).max(40 * k)))
     }
 
-    /// Второй список строки: номер первого действия после «more» и подписи всех таких действий (не больше 200).
-    fn more_items(&self, row: u16) -> (usize, Vec<String>) {
-        let Some(r) = self.s.rows.get(row as usize) else { return (0, Vec::new()) };
-        let Some(m) = r.fixes.iter().position(|f| f.id == "more") else { return (0, Vec::new()) };
-        (m + 1, r.fixes[m + 1..].iter().take(200).map(|f| f.label.clone()).collect())
-    }
-
-    /// Сетка второго списка: строк в колонке, число колонок, ширина колонки.
-    fn more_grid(&mut self, labels: &[String]) -> (i32, i32, i32) {
+    /// Первый список строки: (место, строк в колонке, ширина колонки). Под кнопкой строки, правым краем к ней;
+    /// не помещается вниз — над кнопкой; не помещается и так — прижат к краю окна.
+    fn first_rect(&mut self, row: u16) -> (Rect, i32, i32) {
         let k = self.s.k;
         let px = self.fs(14);
-        let per = ((self.s.h - 20 * k) / (24 * k)).max(4);
-        let n = labels.len().max(1) as i32;
-        let cols = (n + per - 1) / per;
-        let per = (n + cols - 1) / cols; // ровные колонки
-        let mut cw = 0;
-        for l in labels {
-            cw = cw.max(self.width(l, px, false));
+        let items = self.s.first_list(row);
+        let mut natural = 0;
+        for (_, l, more) in &items {
+            natural = natural.max(self.width(l, px, false) + if *more { 16 * k } else { 0 });
         }
-        let cw = (cw + 22 * k).min(((self.s.w - 14 * k) / cols).max(60 * k));
-        (per, cols, cw)
+        let b = self.s.fix_anchor;
+        let natural = (natural + 38 * k).max(b.w - 6 * k);
+        let (per, cols, cw) = self.list_grid(items.len(), natural, self.s.w - 8 * k);
+        let (w, h) = (cols * cw + 6 * k, per * 24 * k + 6 * k);
+        let y = if b.bottom() + 2 * k + h <= self.s.h - 4 * k {
+            b.bottom() + 2 * k
+        } else if b.y - 2 * k - h >= 4 * k {
+            b.y - 2 * k - h
+        } else {
+            (self.s.h - h - 4 * k).max(4 * k)
+        };
+        (Rect::new((b.right() - w).clamp(4 * k, (self.s.w - w - 4 * k).max(4 * k)), y, w, h), per, cw)
+    }
+
+    /// Второй список (после пункта `m`): (место, строк в колонке, ширина колонки). Слева от первого списка — тот
+    /// стоит у правого края окна, — верхом к своему пункту; слева тесно (узкое окно) — поверх, по середине окна.
+    fn more_rect(&mut self, row: u16, m: u16) -> (Rect, i32, i32) {
+        let k = self.s.k;
+        let px = self.fs(14);
+        let (first, first_per, _) = self.first_rect(row);
+        let items = self.s.more_list(row, m);
+        let mut natural = 0;
+        for (_, l) in &items {
+            natural = natural.max(self.width(l, px, false));
+        }
+        let natural = natural + 22 * k;
+        let left = first.x - 6 * k;
+        let beside = left >= natural.min(220 * k) + 6 * k;
+        let (per, cols, cw) = self.list_grid(items.len(), natural, if beside { left } else { self.s.w - 8 * k });
+        let (w, h) = (cols * cw + 6 * k, per * 24 * k + 6 * k);
+        let x = if beside { (first.x - 2 * k - w).max(4 * k) } else { ((self.s.w - w) / 2).max(4 * k) };
+        let pos = self.s.first_list(row).iter().position(|(i, _, _)| *i == m as usize).unwrap_or(0) as i32;
+        let y = (first.y + (pos % first_per.max(1)) * 24 * k).clamp(4 * k, (self.s.h - h - 4 * k).max(4 * k));
+        (Rect::new(x, y, w, h), per, cw)
+    }
+
+    /// Списки действий строки: первый и, если раскрыт пункт `open`, рядом второй.
+    fn row_lists(&mut self, row: u16, open: Option<u16>) {
+        let k = self.s.k;
+        let px = self.fs(14);
+        let (r, per, cw) = self.first_rect(row);
+        self.c.fill(Rect::new(r.x + 2 * k, r.y + 2 * k, r.w, r.h), 0x707070); // тень
+        self.c.raised(r, FACE);
+        for (n, (idx, label, more)) in self.s.first_list(row).iter().enumerate() {
+            let (col, line) = (n as i32 / per, n as i32 % per);
+            let ir = Rect::new(r.x + 3 * k + col * cw, r.y + 3 * k + line * 24 * k, cw, 24 * k);
+            let h = Hit::FixItem(row, *idx as u16);
+            self.hit(ir, h);
+            // пункт, чей список сейчас раскрыт, остаётся выделенным
+            let sel = self.hover(h) || (*more && open == Some(*idx as u16));
+            if sel {
+                self.c.fill(ir, SELECT);
+            }
+            let col = if sel { WHITE } else { BLACK };
+            let label = self.g.fonts.fit(label, cw - if *more { 40 * k } else { 28 * k }, px, false);
+            self.text_l(ir, 22 * k, &label, col, px, false);
+            if *more {
+                // треугольник «раскрывается вбок»
+                let (ax, ay) = (ir.right() - 13 * k, ir.y + ir.h / 2);
+                for i in 0..4 * k {
+                    let half = 4 * k - 1 - i;
+                    self.c.vline(ax + i, ay - half, half * 2 + 1, col);
+                }
+            }
+        }
+        let Some(m) = open else { return };
+        let (r, per, cw) = self.more_rect(row, m);
+        self.c.fill(Rect::new(r.x + 2 * k, r.y + 2 * k, r.w, r.h), 0x707070);
+        self.c.raised(r, FACE);
+        for (n, (idx, label)) in self.s.more_list(row, m).iter().enumerate() {
+            let (col, line) = (n as i32 / per, n as i32 % per);
+            let ir = Rect::new(r.x + 3 * k + col * cw, r.y + 3 * k + line * 24 * k, cw, 24 * k);
+            let h = Hit::FixItem(row, *idx as u16);
+            self.hit(ir, h);
+            let hov = self.hover(h);
+            if hov {
+                self.c.fill(ir, SELECT);
+            }
+            let label = self.g.fonts.fit(label, cw - 14 * k, px, false);
+            self.text_l(ir, 8 * k, &label, if hov { WHITE } else { BLACK }, px, false);
+        }
     }
 
     fn popup_rect(&mut self) -> Rect {
@@ -3746,30 +3935,9 @@ impl P<'_, '_> {
                 let x = (sr.right() - w).max(4 * k);
                 Rect::new(x, sr.bottom() + 2 * k, w, n * 40 * k + 8 * k)
             }
-            Popup::RowMore(i) => {
-                // все действия после «more», в столько колонок, чтобы влезть в окно по высоте
-                let (_, labels) = self.more_items(i);
-                let (per, cols, cw) = self.more_grid(&labels);
-                let b = self.s.fix_anchor;
-                let w = (cols * cw + 6 * k).min(self.s.w - 8 * k);
-                let h = per * 24 * k + 6 * k;
-                let x = (b.right() - w).clamp(4 * k, (self.s.w - w - 4 * k).max(4 * k));
-                let y = (b.y - h / 2).clamp(4 * k, (self.s.h - h - 4 * k).max(4 * k));
-                Rect::new(x, y, w, h)
-            }
-            Popup::RowFixes(i) => {
-                // под кнопкой строки, правым краем к ней; не помещается вниз — над кнопкой
-                let labels: Vec<String> = self.first_items(i);
-                let mut w = 0;
-                for l in &labels {
-                    w = w.max(self.width(l, px, false));
-                }
-                let b = self.s.fix_anchor;
-                let w = (w + 44 * k).max(b.w).min(self.s.w - 8 * k);
-                let h = labels.len().max(1) as i32 * 24 * k + 6 * k;
-                let y = if b.bottom() + 2 * k + h <= self.s.h { b.bottom() + 2 * k } else { b.y - 2 * k - h };
-                Rect::new((b.right() - w).max(4 * k), y, w, h)
-            }
+            // с запасом на тень; для списков строки это только область перерисовки — рисует их row_lists
+            Popup::RowFixes(i) => self.first_rect(i).0.inset(-3 * k),
+            Popup::RowMore(i, m) => self.first_rect(i).0.union(self.more_rect(i, m).0).inset(-3 * k),
             Popup::Problems => {
                 // под кнопкой «⋯», правым краем к ней
                 let list = self.s.problems();
@@ -3788,6 +3956,11 @@ impl P<'_, '_> {
         let r = self.popup_rect();
         if r.is_empty() || !self.painting(r) && self.hits.is_none() {
             return;
+        }
+        match self.s.popup {
+            Popup::RowFixes(row) => return self.row_lists(row, None),
+            Popup::RowMore(row, m) => return self.row_lists(row, Some(m)),
+            _ => {}
         }
         let k = self.s.k;
         self.c.fill(Rect::new(r.x + 2 * k, r.y + 2 * k, r.w, r.h), 0x707070); // тень
@@ -3850,35 +4023,7 @@ impl P<'_, '_> {
                 }
             }
             Popup::Sessions => self.sessions_list(r),
-            Popup::RowMore(row) => {
-                let (first, labels) = self.more_items(row);
-                let (per, _, cw) = self.more_grid(&labels);
-                for (i, label) in labels.iter().enumerate() {
-                    let (col, line) = (i as i32 / per, i as i32 % per);
-                    let ir = Rect::new(r.x + 3 * k + col * cw, r.y + 3 * k + line * 24 * k, cw, 24 * k);
-                    let h = Hit::FixItem(row, (first + i).min(255) as u8);
-                    self.hit(ir, h);
-                    let hov = self.hover(h);
-                    if hov {
-                        self.c.fill(ir, SELECT);
-                    }
-                    let label = self.g.fonts.fit(label, cw - 14 * k, px, false);
-                    self.text_l(ir, 8 * k, &label, if hov { WHITE } else { BLACK }, px, false);
-                }
-            }
-            Popup::RowFixes(row) => {
-                let labels: Vec<String> = self.first_items(row);
-                for (i, label) in labels.iter().enumerate() {
-                    let ir = Rect::new(r.x + 3 * k, r.y + 3 * k + i as i32 * 24 * k, r.w - 6 * k, 24 * k);
-                    let h = Hit::FixItem(row, i as u8 + 1);
-                    self.hit(ir, h);
-                    let hov = self.hover(h);
-                    if hov {
-                        self.c.fill(ir, SELECT);
-                    }
-                    self.text_l(ir, 22 * k, label, if hov { WHITE } else { BLACK }, px, false);
-                }
-            }
+            Popup::RowFixes(_) | Popup::RowMore(..) => {} // нарисованы выше (row_lists)
             Popup::Problems => {
                 let list = self.s.problems();
                 if list.is_empty() {
@@ -4262,60 +4407,132 @@ mod tests {
         assert!(!c.iter().any(|c| matches!(c, Cmd::RunFix { id, .. } if id == "b")));
     }
 
-    /// «Ещё ▸»: действия после «more» открываются вторым списком в несколько колонок; выбор в нём запускает
-    /// именно то действие; обновление проверок второй список не закрывает.
+    /// Списки действий строки, как их видит окно, получающее строки через общий файл: первый список — обычные
+    /// действия и раскрывающиеся пункты; нажатие на такой пункт открывает рядом его список в несколько колонок.
+    /// Всё помещается в окне (и при масштабе ×2), обновление проверок списки не закрывает и начатое нажатие не
+    /// отменяет, выбор запускает именно выбранное действие, колесо мыши не крутит таблицу под списком.
     #[test]
-    fn more_item_opens_a_second_list_with_all_the_rest() {
+    fn row_lists_cascade_fit_the_window_and_take_clicks() {
         let mut fixes: Vec<(String, String, Option<String>)> =
-            vec![("menu".into(), "VPN".into(), None), ("heal".into(), "Починить".into(), None), ("more".into(), "Ещё".into(), None)];
-        fixes.extend((0..70).map(|i| ("pin".to_string(), format!("Сервер {i:02}"), Some(format!("id{i:02}")))));
+            vec![("menu".into(), "VPN".into(), None), ("proxy_off".into(), "Починить".into(), None), ("more".into(), "Серверы A".into(), None)];
+        fixes.extend((0..60).map(|i| ("svc_restart".to_string(), format!("Сервер A{i:02}, страна, Extra"), Some(format!("a{i:02}")))));
+        fixes.push(("more".into(), "Серверы B".into(), None));
+        fixes.extend((0..45).map(|i| ("svc_restart".to_string(), format!("Сервер B{i:02}"), Some(format!("b{i:02}")))));
         let rows = || {
             let f: Vec<(&str, &str, Option<&str>)> = fixes.iter().map(|(a, b, c)| (a.as_str(), b.as_str(), c.as_deref())).collect();
-            vec![chk("net", "VPN", "info", "", &f)]
+            // через тот же отбор, что проходит строка по дороге в окно
+            crate::sched::as_reader_sees(&[chk("net", "VPN", "info", "", &f)])
         };
-        let mut u = Ui::new(1, 1300, 800);
-        u.set_checks(rows(), false);
-        u.ensure_hits();
-        let r = u.hit_rect(Hit::Fix(0));
-        u.mouse_down(r.x + 5, r.y + 5);
-        u.mouse_up(r.x + 5, r.y + 5);
-        assert_eq!(u.st.popup, Popup::RowFixes(0));
-        u.hits_ok = false;
-        u.ensure_hits();
-        // в первом списке — «Починить» и «Ещё», серверов нет
-        let first: Vec<Hit> = u.hits.iter().map(|(_, h)| *h).filter(|h| matches!(h, Hit::FixItem(..))).collect();
-        assert_eq!(first, [Hit::FixItem(0, 1), Hit::FixItem(0, 2)]);
-        let m = u.hit_rect(Hit::FixItem(0, 2));
-        u.mouse_down(m.x + 5, m.y + 5);
-        assert!(u.mouse_up(m.x + 5, m.y + 5).is_empty());
-        assert_eq!(u.st.popup, Popup::RowMore(0));
-        u.set_checks(rows(), false);
-        assert_eq!(u.st.popup, Popup::RowMore(0));
-        u.hits_ok = false;
-        u.ensure_hits();
-        let all: Vec<Hit> = u.hits.iter().map(|(_, h)| *h).filter(|h| matches!(h, Hit::FixItem(..))).collect();
-        assert_eq!(all.len(), 70);
-        // все пункты — в пределах окна
-        for h in &all {
-            let r = u.hit_rect(*h);
-            assert!(
-                r.x >= 0 && r.y >= 0 && r.right() <= u.st.w && r.bottom() <= u.st.h,
-                "{h:?} {} {} {} {} в окне {}×{}",
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                u.st.w,
-                u.st.h
-            );
+        assert_eq!(rows()[0].fixes.len(), fixes.len(), "служебные метки и действия должны доходить до окна");
+        // что выбрано: действие либо запускается сразу, либо сначала спрашивает подтверждение
+        let chosen = |u: &Ui, cmds: &[Cmd]| -> Option<String> {
+            cmds.iter()
+                .find_map(|c| if let Cmd::RunFix { arg, .. } = c { arg.clone() } else { None })
+                .or_else(|| u.st.dialog.as_ref().and_then(|d| d.fix.as_ref()).and_then(|f| f.2.clone()))
+        };
+        let items = |u: &mut Ui| -> Vec<(Rect, Hit)> {
+            u.hits_ok = false;
+            u.ensure_hits();
+            u.hits.iter().filter(|(_, h)| matches!(h, Hit::FixItem(..))).copied().collect()
+        };
+        let click = |u: &mut Ui, h: Hit| -> Vec<Cmd> {
+            u.hits_ok = false;
+            u.ensure_hits();
+            let r = u.hit_rect(h);
+            assert!(!r.is_empty(), "{h:?} нет на экране");
+            u.mouse_down(r.x + 4, r.y + 4);
+            u.mouse_up(r.x + 4, r.y + 4)
+        };
+        for k in [1, 2] {
+            let mut u = Ui::new(k, 300, 500);
+            u.set_checks(rows(), false);
+            click(&mut u, Hit::Fix(0));
+            assert_eq!(u.st.popup, Popup::RowFixes(0));
+            // первый список: одно действие и два раскрывающихся пункта; серверов в нём нет
+            let first: Vec<Hit> = items(&mut u).into_iter().map(|x| x.1).collect();
+            assert_eq!(first, [Hit::FixItem(0, 1), Hit::FixItem(0, 2), Hit::FixItem(0, 63)]);
+            assert!(click(&mut u, Hit::FixItem(0, 2)).is_empty());
+            assert_eq!(u.st.popup, Popup::RowMore(0, 2));
+            // пришли новые проверки — оба списка на месте
+            u.set_checks(rows(), false);
+            assert_eq!(u.st.popup, Popup::RowMore(0, 2));
+            let all = items(&mut u);
+            assert_eq!(all.len(), 3 + 60, "первый список остаётся, рядом — 60 серверов");
+            for (r, h) in &all {
+                assert!(
+                    r.x >= 0 && r.y >= 0 && r.right() <= u.st.w && r.bottom() <= u.st.h,
+                    "×{k}: {h:?} за краем окна {}×{}: {} {} {} {}",
+                    u.st.w,
+                    u.st.h,
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h
+                );
+                assert!(r.w >= 40 * k && r.h == 24 * k, "×{k}: {h:?} слишком мал: {}×{}", r.w, r.h);
+            }
+            // пункты второго списка не налезают друг на друга
+            let second: Vec<Rect> = all.iter().filter(|(_, h)| matches!(h, Hit::FixItem(_, j) if *j > 2 && *j < 63)).map(|x| x.0).collect();
+            for (a, ra) in second.iter().enumerate() {
+                for rb in &second[a + 1..] {
+                    assert!(ra.intersect(*rb).is_empty(), "×{k}: пункты второго списка перекрываются");
+                }
+            }
+            // колесо мыши при открытом списке таблицу не крутит
+            let before = u.st.scroll[0];
+            let t = u.st.geo().table;
+            u.wheel(t.x + 5, t.y + 5, -3.0);
+            assert_eq!(u.st.scroll[0], before);
+            // нажали на «Сервер A42», пока кнопка зажата — обновились проверки, отпустили: выбран именно он
+            u.hits_ok = false;
+            u.ensure_hits();
+            let r = u.hit_rect(Hit::FixItem(0, 3 + 42));
+            u.mouse_down(r.x + 4, r.y + 4);
+            u.set_checks(rows(), false);
+            let cmds = u.mouse_up(r.x + 4, r.y + 4);
+            assert_eq!(chosen(&u, &cmds).as_deref(), Some("a42"), "×{k}");
+            assert_eq!(u.st.popup, Popup::None);
+            u.st.dialog = None;
+            // второй раскрывающийся пункт: его список — только его серверы; повторное нажатие сворачивает список
+            click(&mut u, Hit::Fix(0));
+            click(&mut u, Hit::FixItem(0, 63));
+            assert_eq!(u.st.popup, Popup::RowMore(0, 63));
+            assert_eq!(items(&mut u).len(), 3 + 45);
+            click(&mut u, Hit::FixItem(0, 63));
+            assert_eq!(u.st.popup, Popup::RowFixes(0));
+            // из раскрытого списка можно перейти в соседний и выбрать там
+            click(&mut u, Hit::FixItem(0, 2));
+            click(&mut u, Hit::FixItem(0, 63));
+            let cmds = click(&mut u, Hit::FixItem(0, 64 + 7));
+            assert_eq!(chosen(&u, &cmds).as_deref(), Some("b07"), "×{k}");
+            u.st.dialog = None;
+            // обычное действие первого списка работает и при раскрытом втором
+            click(&mut u, Hit::Fix(0));
+            click(&mut u, Hit::FixItem(0, 2));
+            click(&mut u, Hit::FixItem(0, 1));
+            assert_eq!(u.st.popup, Popup::None);
+            u.st.dialog = None;
+            // строка исчезла — списки закрываются
+            click(&mut u, Hit::Fix(0));
+            click(&mut u, Hit::FixItem(0, 2));
+            u.set_checks(Vec::new(), false);
+            assert_eq!(u.st.popup, Popup::None);
         }
-        // «Сервер 42» — действие № 3 + 42
-        let r = u.hit_rect(Hit::FixItem(0, 45));
-        u.mouse_down(r.x + 5, r.y + 5);
-        let cmds = u.mouse_up(r.x + 5, r.y + 5);
-        assert_eq!(u.st.popup, Popup::None);
-        let arg = cmds.iter().find_map(|c| if let Cmd::RunFix { arg, .. } = c { arg.clone() } else { None });
-        assert_eq!(arg.as_deref(), Some("id42"));
+    }
+
+    #[test]
+    fn row_list_contents() {
+        let mut u = Ui::new(1, 300, 500);
+        u.set_checks(
+            vec![chk("net", "А", "info", "", &[("menu", "М", None), ("a", "A", None), ("more", "X", None), ("b", "B", None), ("more", "Y", None)])],
+            false,
+        );
+        let first: Vec<(usize, bool)> = u.st.first_list(0).into_iter().map(|(i, _, m)| (i, m)).collect();
+        assert_eq!(first, [(1, false), (2, true), (4, true)]);
+        assert_eq!(u.st.more_list(0, 2), [(3, "B".to_string())]);
+        // пустой раскрывающийся пункт, не раскрывающийся пункт, несуществующая строка — пусто, без паники
+        assert!(u.st.more_list(0, 4).is_empty() && u.st.more_list(0, 1).is_empty() && u.st.more_list(9, 2).is_empty());
+        assert!(u.st.first_list(9).is_empty());
     }
 
     #[test]

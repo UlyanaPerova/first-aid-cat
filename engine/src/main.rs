@@ -12,6 +12,7 @@
 //!   UI_K=2           — масштаб интерфейса (по умолчанию — масштаб монитора)
 //!   UI_SHOT=файл.png — без окна нарисовать всё окно в PNG; UI_H=высота окна, T=секунды (момент анимации),
 //!                      UI_FAKE=ok|fix (образцы данных вместо проверок), UI_DO="fix0;speed;menu2;sessions;heal;about;tab1"
+//!                      (ещё: "menu:<строка>" — нажать кнопку строки, "item:<подпись>" — пункт её списка действий)
 //!   WIDGET_SHOT=файл.png — то же для виджета; WIDGET_HOVER=1 — как под мышью; WIDGET_MAC=папка — widget.json
 //!                      для виджета macOS; WIDGET_CONCEPT=1|warn|bad — данные как на концептах
 //!   WIDGET_ANIM_LOG=1 — виджет пишет в журнал, какие кадры анимации рисует
@@ -1833,7 +1834,9 @@ fn ui_shot(app: &mut App, path: &str) {
     // данные: образцы (UI_FAKE) или настоящие проверки (читают систему, ничего не меняют)
     let (checks, sessions) = match &fake {
         Some(kind) => (ui::demo_checks(kind), ui::demo_sessions()),
-        None => (diag::run_all(), diag::all_sessions(12)),
+        // как в окне, которое получает строки через общий файл от другой копии программы (обычный случай: проверяют
+        // виджет или значок) — снимок обязан показывать то же, что видит человек
+        None => (sched::as_reader_sees(&diag::run_all()), diag::all_sessions(12)),
     };
     for i in 0..n.max(2) {
         app.render(i as f64 / fps);
